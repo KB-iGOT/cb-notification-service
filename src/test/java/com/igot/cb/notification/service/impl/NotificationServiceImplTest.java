@@ -916,6 +916,18 @@ class NotificationServiceImplTest {
     }
 
     @Test
+    void testGetResetNotificationCount_writeFails_returnsError() {
+        when(accessTokenValidator.fetchUserIdFromAccessToken(AUTH_TOKEN)).thenReturn(USER_ID);
+        when(cassandraOperation.updateRecord(anyString(), anyString(), anyMap(), anyMap()))
+                .thenReturn(Map.of(Constants.RESPONSE, Constants.FAILED));
+
+        ApiResponse response = notificationService.getResetNotificationCount(AUTH_TOKEN);
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, response.getResponseCode());
+        assertEquals(Constants.FAILED, response.getParams().getStatus());
+    }
+
+    @Test
     void testGetResetNotificationCount_badRequest_whenUserIdMissing() {
         when(accessTokenValidator.fetchUserIdFromAccessToken(AUTH_TOKEN)).thenReturn("");
 

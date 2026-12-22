@@ -96,12 +96,16 @@ public class NotificationController {
         return new ResponseEntity<>(response, HttpStatus.OK);
     }
 
-    @GetMapping("/reset/unread/count")
+    /**
+     * Clears the bell badge. It changes data, so POST is the right verb (browsers and proxies may
+     * repeat or prefetch a GET). GET stays for existing clients until the portal and Kong move to POST.
+     */
+    @RequestMapping(value = "/reset/unread/count", method = {RequestMethod.GET, RequestMethod.POST})
     public ResponseEntity<ApiResponse> getResetNotificationCount(
             @RequestHeader(Constants.X_AUTH_TOKEN) String token) {
 
         ApiResponse response = notificationService.getResetNotificationCount(token);
-        return new ResponseEntity<>(response, HttpStatus.OK);
+        return new ResponseEntity<>(response, response.getResponseCode());
     }
 
 
