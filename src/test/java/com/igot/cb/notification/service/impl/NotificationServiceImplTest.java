@@ -522,6 +522,87 @@ class NotificationServiceImplTest {
     }
 
 
+    /** A service whose global-notification cache uses the given TTL (the shared one is built with 0). */
+    private NotificationServiceImpl serviceWithGlobalCacheTtl(long ttlSeconds) {
+        when(cbServerProperties.getGlobalNotificationCountCacheTtlSeconds()).thenReturn(ttlSeconds);
+        return new NotificationServiceImpl(accessTokenValidator, cassandraOperation, objectMapper,
+                notificationSettingRepository, cbServerProperties, producer, null);
+    }
+
+    private void stubUnreadCounter(List<Map<String, Object>> counterRows) {
+        when(accessTokenValidator.fetchUserIdFromAccessToken(AUTH_TOKEN)).thenReturn("user-1");
+        when(cassandraOperation.getRecordsByProperties(eq(Constants.KEYSPACE_SUNBIRD),
+                eq(Constants.TABLE_UNREAD_NOTIFICATION_COUNT), anyMap(), anyList(), anyInt()))
+                .thenReturn(counterRows);
+    }
+
+    private void verifyGlobalReads(int times) {
+        verify(cassandraOperation, times(times)).getRecordsByProperties(eq(Constants.KEYSPACE_SUNBIRD),
+                eq(Constants.TABLE_GLOBAL_NOTIFICATION), anyMap(), eq(List.of(Constants.CREATED_AT)),
+                eq(Constants.MAX_NOTIFICATIONS_FETCH_FOR_COUNT));
+    }
+
+    @Test
+    void testGetUnreadNotificationCount_globalReadIsCachedAcrossCalls() {
+        NotificationServiceImpl service = serviceWithGlobalCacheTtl(60);
+        Instant lastUpdated = Instant.now().minusSeconds(3600);
+        stubUnreadCounter(List.of(Map.of(Constants.COUNT, 2, Constants.UPDATED_AT, lastUpdated)));
+        when(cassandraOperation.getRecordsByProperties(eq(Constants.KEYSPACE_SUNBIRD),
+                eq(Constants.TABLE_GLOBAL_NOTIFICATION), anyMap(), anyList(), anyInt()))
+                .thenReturn(List.of(
+                        Map.of(Constants.CREATED_AT, Instant.now()),
+                        Map.of(Constants.CREATED_AT, lastUpdated.minusSeconds(60))));
+
+        // 2 from the user's counter + 1 global newer than the counter's updated_at
+        assertEquals(3, service.getUnreadNotificationCount(AUTH_TOKEN, 7).getResult().get("unread"));
+        assertEquals(3, service.getUnreadNotificationCount(AUTH_TOKEN, 7).getResult().get("unread"));
+        verifyGlobalReads(1);
+    }
+
+    @Test
+    void testGetUnreadNotificationCount_ttlZeroDisablesCache() {
+        NotificationServiceImpl service = serviceWithGlobalCacheTtl(0);
+        stubUnreadCounter(Collections.emptyList());
+        when(cassandraOperation.getRecordsByProperties(eq(Constants.KEYSPACE_SUNBIRD),
+                eq(Constants.TABLE_GLOBAL_NOTIFICATION), anyMap(), anyList(), anyInt()))
+                .thenReturn(List.of(Map.of(Constants.CREATED_AT, Instant.now())));
+
+        service.getUnreadNotificationCount(AUTH_TOKEN, 7);
+        service.getUnreadNotificationCount(AUTH_TOKEN, 7);
+        verifyGlobalReads(2);
+    }
+
+    @Test
+    void testGetUnreadNotificationCount_emptyGlobalResultIsNotCached() {
+        NotificationServiceImpl service = serviceWithGlobalCacheTtl(60);
+        stubUnreadCounter(Collections.emptyList());
+        when(cassandraOperation.getRecordsByProperties(eq(Constants.KEYSPACE_SUNBIRD),
+                eq(Constants.TABLE_GLOBAL_NOTIFICATION), anyMap(), anyList(), anyInt()))
+                .thenReturn(Collections.emptyList())
+                .thenReturn(List.of(Map.of(Constants.CREATED_AT, Instant.now())));
+
+        assertEquals(0, service.getUnreadNotificationCount(AUTH_TOKEN, 7).getResult().get("unread"));
+        assertEquals(1, service.getUnreadNotificationCount(AUTH_TOKEN, 7).getResult().get("unread"));
+    }
+
+    @Test
+    void testCreateGlobalNotification_evictsGlobalCountCache() {
+        NotificationServiceImpl service = serviceWithGlobalCacheTtl(60);
+        stubUnreadCounter(Collections.emptyList());
+        when(cassandraOperation.getRecordsByProperties(eq(Constants.KEYSPACE_SUNBIRD),
+                eq(Constants.TABLE_GLOBAL_NOTIFICATION), anyMap(), anyList(), anyInt()))
+                .thenReturn(List.of(Map.of(Constants.CREATED_AT, Instant.now())))
+                .thenReturn(List.of(Map.of(Constants.CREATED_AT, Instant.now()), Map.of(Constants.CREATED_AT, Instant.now())));
+        when(cassandraOperation.insertRecord(anyString(), eq(Constants.TABLE_GLOBAL_NOTIFICATION), anyMap()))
+                .thenReturn(new ApiResponse());
+
+        assertEquals(1, service.getUnreadNotificationCount(AUTH_TOKEN, 7).getResult().get("unread"));
+        service.createGlobalNotification(NotificationSubCategory.COURSE_PUBLISHED,
+                new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode().put("type", "info"));
+        assertEquals(2, service.getUnreadNotificationCount(AUTH_TOKEN, 7).getResult().get("unread"));
+        verifyGlobalReads(2);
+    }
+
     @Test
     void testGetUnreadNotificationCount_userIdMissing() {
         String authToken = "Bearer xyz";

@@ -5,6 +5,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.igot.cb.notification.entity.NotificationSettingEntity;
 import com.igot.cb.notification.enums.NotificationCategory;
 import com.igot.cb.notification.enums.NotificationReadStatus;
@@ -50,6 +52,18 @@ public class NotificationServiceImpl implements NotificationService {
     private CbServerProperties cbServerProperties;
     private Producer producer;
     private FormExpiryValidator formExpiryValidator;
+
+    /** Single key of {@link #globalCreatedAtCache}: the cache holds one value. */
+    private static final String GLOBAL_CREATED_AT_CACHE_KEY = "global";
+
+    /**
+     * created_at of the newest global notifications, used only by the unread-count API. The
+     * 'global' partition is the same for every user and was read on every bell refresh, so it is
+     * cached per instance for notification.global.count.cache.ttl.seconds (0 disables). Evicted
+     * on global create on this instance; other instances pick up a new global within the TTL.
+     */
+    private final Cache<String, List<Instant>> globalCreatedAtCache;
+
     public NotificationServiceImpl(AccessTokenValidator accessTokenValidator, CassandraOperation cassandraOperation,
             ObjectMapper objectMapper, NotificationSettingRepository notificationSettingRepository,
             CbServerProperties cbServerProperties, Producer producer, FormExpiryValidator formExpiryValidator) {
@@ -60,6 +74,10 @@ public class NotificationServiceImpl implements NotificationService {
         this.cbServerProperties = cbServerProperties;
         this.producer = producer;
         this.formExpiryValidator = formExpiryValidator;
+        this.globalCreatedAtCache = Caffeine.newBuilder()
+                .maximumSize(1)
+                .expireAfterWrite(Duration.ofSeconds(Math.max(0, cbServerProperties.getGlobalNotificationCountCacheTtlSeconds())))
+                .build();
     }
 
     private final Logger logger = LoggerFactory.getLogger(NotificationServiceImpl.class);
@@ -349,6 +367,7 @@ public class NotificationServiceImpl implements NotificationService {
                 return response;
             }
 
+            globalCreatedAtCache.invalidateAll();
             Map<String, Object> formattedResponse = prepareNotificationResponse(globalNotification);
             response.setResponseCode(HttpStatus.OK);
             response.setResult(Map.of("notification", formattedResponse));
@@ -833,6 +852,35 @@ public class NotificationServiceImpl implements NotificationService {
         return updated;
     }
 
+    /**
+     * Cached created_at values of up to {@code MAX_NOTIFICATIONS_FETCH_FOR_COUNT} global
+     * notifications. Only the created_at column is read. Empty DB results are not cached, so a
+     * transient failure (the Cassandra helper returns an empty list) is not pinned for the TTL.
+     */
+    private List<Instant> fetchGlobalCreatedAtForCount() {
+        List<Instant> cached = globalCreatedAtCache.getIfPresent(GLOBAL_CREATED_AT_CACHE_KEY);
+        if (cached != null) {
+            return cached;
+        }
+        List<Map<String, Object>> rows = cassandraOperation.getRecordsByProperties(
+                Constants.KEYSPACE_SUNBIRD,
+                Constants.TABLE_GLOBAL_NOTIFICATION,
+                Map.of(Constants.USER_ID, Constants.GLOBAL),
+                List.of(CREATED_AT),
+                MAX_NOTIFICATIONS_FETCH_FOR_COUNT
+        );
+        if (CollectionUtils.isEmpty(rows)) {
+            return Collections.emptyList();
+        }
+        List<Instant> createdAts = rows.stream()
+                .map(n -> n.get(CREATED_AT))
+                .filter(Instant.class::isInstance)
+                .map(Instant.class::cast)
+                .toList();
+        globalCreatedAtCache.put(GLOBAL_CREATED_AT_CACHE_KEY, createdAts);
+        return createdAts;
+    }
+
     private List<Map<String, Object>> fetchGlobalNotifications(int limit) {
         return cassandraOperation.getRecordsByProperties(
                 Constants.KEYSPACE_SUNBIRD,
@@ -987,17 +1035,15 @@ public class NotificationServiceImpl implements NotificationService {
                         unreadCount = recordCount.intValue();
                         Instant lastUpdated = record.get(UPDATED_AT) instanceof Instant recordUpdatedAt ? recordUpdatedAt : null;
                         if (lastUpdated != null ) {
-                            int globalNotificationCount = fetchGlobalNotifications(MAX_NOTIFICATIONS_FETCH_FOR_COUNT).stream()
-                                    .filter(n -> n.get(CREATED_AT) instanceof Instant recordCreatedAt && recordCreatedAt.isAfter(lastUpdated))
-                                    .toList().size();
+                            int globalNotificationCount = (int) fetchGlobalCreatedAtForCount().stream()
+                                    .filter(createdAt -> createdAt.isAfter(lastUpdated))
+                                    .count();
                             unreadCount += globalNotificationCount;
                         }
                     }
                 }
             } else {
-                List<Map<String,Object>> globalNotifications = fetchGlobalNotifications(MAX_NOTIFICATIONS_FETCH_FOR_COUNT);
-                int globalCount = CollectionUtils.isNotEmpty(globalNotifications) ? globalNotifications.size() : 0;
-                unreadCount = globalCount;
+                unreadCount = fetchGlobalCreatedAtForCount().size();
             }
 
 

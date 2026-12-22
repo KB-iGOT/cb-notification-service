@@ -138,4 +138,8 @@ public class CbServerProperties {
   @Value("${forms.cache.max.size}")
   private long formsCacheMaxSize;
 
+  /** TTL of the in-process cache of global notifications used by unread/count; 0 disables it. */
+  @Value("${notification.global.count.cache.ttl.seconds:60}")
+  private long globalNotificationCountCacheTtlSeconds;
+
 }
