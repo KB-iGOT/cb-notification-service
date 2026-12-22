@@ -497,6 +497,11 @@ public class NotificationServiceImpl implements NotificationService {
                 updateErrorDetails(response, Constants.USER_ID_DOESNT_EXIST, HttpStatus.BAD_REQUEST);
                 return response;
             }
+            if (page < 0 || size <= 0) {
+                // page=-1 used to make a negative subList index and a 500.
+                updateErrorDetails(response, Constants.INVALID_PAGE_OR_SIZE, HttpStatus.BAD_REQUEST);
+                return response;
+            }
 
             Optional<NotificationSettingEntity> settingOpt =
                     notificationSettingRepository.findByUserIdAndNotificationTypeAndIsDeletedFalse(userId, String.valueOf(NotificationType.IN_APP));
@@ -611,8 +616,8 @@ public class NotificationServiceImpl implements NotificationService {
                     .toList();
 
             int total = filteredBySubType.size();
-            int fromIndex = Math.min(page * size, total);
-            int toIndex = Math.min(fromIndex + size, total);
+            int fromIndex = (int) Math.min((long) page * size, total);
+            int toIndex = (int) Math.min((long) fromIndex + size, total);
             if (fromIndex > toIndex) fromIndex = toIndex;
 
             List<Map<String, Object>> paginated = filteredBySubType.subList(fromIndex, toIndex);
