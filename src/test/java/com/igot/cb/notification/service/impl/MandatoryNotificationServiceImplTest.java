@@ -55,7 +55,7 @@ class MandatoryNotificationServiceImplTest {
     @BeforeEach
     void setUp() {
         closeable = MockitoAnnotations.openMocks(this);
-        when(cbServerProperties.getMandatoryNotificationMaxFetchLimit()).thenReturn(100);
+        when(cbServerProperties.getMandatoryNotificationStatusFetchLimit()).thenReturn(5000);
     }
 
     @AfterEach
@@ -92,11 +92,31 @@ class MandatoryNotificationServiceImplTest {
         when(accessTokenValidator.fetchUserIdFromAccessToken(AUTH_TOKEN)).thenReturn("");
     }
 
+    /**
+     * Stubs both reads: the status read (criteria without created_at) returns all records,
+     * and the primary-key read (created_at = x or IN [...]) returns the matching records.
+     */
     private void mockCassandraReturn(List<Map<String, Object>> records) {
-        when(cassandraOperation.getRecordsByProperties(
+        lenient().when(cassandraOperation.getRecordsByProperties(
                 eq(Constants.KEYSPACE_SUNBIRD), eq(Constants.TABLE_MANDATORY_NOTIFICATION),
                 anyMap(), anyList(), anyInt()
-        )).thenReturn(records);
+        )).thenAnswer(inv -> {
+            Map<String, Object> criteria = inv.getArgument(2);
+            Object wanted = criteria.get(CREATED_AT);
+            if (wanted == null) {
+                return records;
+            }
+            List<?> wantedList = wanted instanceof List<?> l ? l : List.of(wanted);
+            return records.stream()
+                    .filter(r -> toInstant(r.get(CREATED_AT)) != null && wantedList.contains(toInstant(r.get(CREATED_AT))))
+                    .toList();
+        });
+    }
+
+    private static Instant toInstant(Object value) {
+        if (value instanceof Instant i) return i;
+        if (value instanceof Date d) return d.toInstant();
+        return null;
     }
 
     private void mockObjectMapperReadTree() throws Exception {
@@ -721,6 +741,58 @@ class MandatoryNotificationServiceImplTest {
             assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, response.getResponseCode());
             assertEquals(Constants.FAILED, response.getParams().getStatus());
             assertEquals(ERR_UPDATING_NOTIFICATION, response.getParams().getErrMsg());
+        }
+    }
+
+    @Nested
+    @DisplayName("KB-16716: more than 100 rows, newest first")
+    class MoreThanOneHundredRows {
+
+        /** 150 rows, oldest first (the table's clustering order); the oldest 120 are read. */
+        private List<Map<String, Object>> rows(Instant now) {
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (int i = 149; i >= 0; i--) {
+                rows.add(buildNotification("n" + i, now.minus(i, ChronoUnit.MINUTES), "ALERT", i >= 30, false));
+            }
+            return rows;
+        }
+
+        @Test
+        @DisplayName("list returns the newest rows and counts the whole window")
+        void list_returnsNewestAndCountsAll() throws Exception {
+            mockValidUser();
+            mockObjectMapperReadTree();
+            mockCassandraReturn(rows(Instant.now()));
+            ApiResponse response = service.getMandatoryNotificationsList(AUTH_TOKEN, 30, 0, 5, NotificationReadStatus.BOTH, null);
+            assertEquals(HttpStatus.OK, response.getResponseCode());
+            List<Map<String, Object>> page = (List<Map<String, Object>>) response.getResult().get(NOTIFICATIONS);
+            assertEquals(5, page.size());
+            assertEquals("n0", page.get(0).get(NOTIFICATION_ID));
+            assertEquals(150, response.getResult().get(TOTAL_COUNT));
+            verify(cassandraOperation).getRecordsByProperties(
+                    eq(Constants.KEYSPACE_SUNBIRD), eq(Constants.TABLE_MANDATORY_NOTIFICATION),
+                    eq(Map.of(USER_ID, USER_ID_VAL)), anyList(), eq(5000));
+        }
+
+        @Test
+        @DisplayName("current returns the oldest unread row even when 100+ older rows are read")
+        void current_findsUnreadBeyondFirst100() throws Exception {
+            mockValidUser();
+            mockObjectMapperReadTree();
+            mockCassandraReturn(rows(Instant.now()));
+            ApiResponse response = service.getCurrentMandatoryNotification(AUTH_TOKEN);
+            assertEquals(HttpStatus.OK, response.getResponseCode());
+            Map<String, Object> notification = (Map<String, Object>) response.getResult().get(NOTIFICATION);
+            assertEquals("n29", notification.get(NOTIFICATION_ID));
+        }
+
+        @Test
+        @DisplayName("list rejects a negative page with 400 instead of failing")
+        void list_negativePage_returnsBadRequest() {
+            mockValidUser();
+            ApiResponse response = service.getMandatoryNotificationsList(AUTH_TOKEN, 30, -1, 5, NotificationReadStatus.BOTH, null);
+            assertEquals(HttpStatus.BAD_REQUEST, response.getResponseCode());
+            assertEquals(INVALID_PAGE_OR_SIZE, response.getParams().getErrMsg());
         }
     }
 }

@@ -27,6 +27,15 @@ import static com.igot.cb.util.Constants.*;
 @Slf4j
 public class MandatoryNotificationServiceImpl implements MandatoryNotificationService {
 
+    /**
+     * Small columns read for ALL of a user's mandatory rows to filter, sort, count and page.
+     * MESSAGE (the large JSON) is fetched afterwards only for the rows actually returned.
+     */
+    private static final List<String> STATUS_FIELDS = List.of(NOTIFICATION_ID, CREATED_AT, READ, IS_DELETED, SUB_TYPE);
+
+    /** All display columns, fetched by primary key for the rows that are returned. */
+    private static final List<String> FULL_FIELDS = List.of(NOTIFICATION_ID, CREATED_AT, TYPE, MESSAGE, READ, ROLE, SOURCE, CATEGORY, SUB_CATEGORY, SUB_TYPE, IS_DELETED);
+
     private final AccessTokenValidator accessTokenValidator;
     private final CassandraOperation cassandraOperation;
     private final ObjectMapper objectMapper;
@@ -65,14 +74,18 @@ public class MandatoryNotificationServiceImpl implements MandatoryNotificationSe
                 updateErrorDetails(response, Constants.USER_ID_DOESNT_EXIST, HttpStatus.BAD_REQUEST);
                 return response;
             }
+            if (page < 0 || size <= 0) {
+                updateErrorDetails(response, INVALID_PAGE_OR_SIZE, HttpStatus.BAD_REQUEST);
+                return response;
+            }
             Instant fromDate = ZonedDateTime.now(ZoneOffset.UTC).minusDays(days).toInstant();
-            List<Map<String, Object>> merged = fetchAndMergeNotifications(userId);
-            List<Map<String, Object>> filtered = filterNotifications(merged, fromDate, status);
+            List<Map<String, Object>> statusRows = fetchStatusRows(userId);
+            List<Map<String, Object>> filtered = filterNotifications(statusRows, fromDate, status);
             List<Map<String, Object>> sorted = sortByCreatedAt(filtered);
             List<Map<String, Object>> subTypeStats = buildSubTypeStats(sorted);
             List<Map<String, Object>> bySubType = applySubTypeFilter(sorted, subType);
             response.setResponseCode(HttpStatus.OK);
-            response.setResult(buildPaginatedResult(bySubType, page, size, subTypeStats));
+            response.setResult(buildPaginatedResult(userId, bySubType, page, size, subTypeStats));
             log.info("getMandatoryNotificationsList: completed, count={}", bySubType.size());
         } catch (Exception e) {
             log.error("getMandatoryNotificationsList: Unexpected error - {}", e.getMessage(), e);
@@ -83,17 +96,48 @@ public class MandatoryNotificationServiceImpl implements MandatoryNotificationSe
     }
 
     /**
-     * Fetches notification records for the given user from the mandatory_notification table.
-     *
-     * @param userId the user's unique identifier
-     * @return list of raw notification records from Cassandra
+     * Reads the small status columns of all the user's mandatory rows (up to
+     * mandatory.notification.status.fetch.limit; the driver pages through them).
+     * The table is clustered created_at ASC, so the old read with LIMIT 100 returned the
+     * user's OLDEST 100 rows: once a user had more than 100, newer rows were never seen.
      */
-    private List<Map<String, Object>> fetchAndMergeNotifications(String userId) {
-        List<String> fields = List.of(NOTIFICATION_ID, CREATED_AT, TYPE, MESSAGE, READ, ROLE, SOURCE, CATEGORY, SUB_CATEGORY, SUB_TYPE, IS_DELETED);
-        return cassandraOperation.getRecordsByProperties(
+    private List<Map<String, Object>> fetchStatusRows(String userId) {
+        List<Map<String, Object>> rows = cassandraOperation.getRecordsByProperties(
                 Constants.KEYSPACE_SUNBIRD, Constants.TABLE_MANDATORY_NOTIFICATION,
-                Map.of(USER_ID, userId), fields, cbServerProperties.getMandatoryNotificationMaxFetchLimit()
-        );
+                Map.of(USER_ID, userId), STATUS_FIELDS, cbServerProperties.getMandatoryNotificationStatusFetchLimit());
+        return rows == null ? Collections.emptyList() : rows;
+    }
+
+    /**
+     * Loads all display columns for the given status rows in one query, by primary key
+     * (user_id, created_at IN ...), and returns them in the same order. Rows that disappeared
+     * between the two reads are skipped.
+     */
+    private List<Map<String, Object>> fetchFullRows(String userId, List<Map<String, Object>> statusRows) {
+        List<Instant> createdAts = statusRows.stream()
+                .map(r -> getInstant(r.get(CREATED_AT)))
+                .filter(Objects::nonNull)
+                .toList();
+        if (createdAts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, Object> key = new HashMap<>();
+        key.put(USER_ID, userId);
+        key.put(CREATED_AT, createdAts.size() == 1 ? createdAts.get(0) : new ArrayList<>(createdAts));
+        List<Map<String, Object>> rows = cassandraOperation.getRecordsByProperties(
+                Constants.KEYSPACE_SUNBIRD, Constants.TABLE_MANDATORY_NOTIFICATION,
+                key, FULL_FIELDS, createdAts.size());
+        if (CollectionUtils.isEmpty(rows)) {
+            return Collections.emptyList();
+        }
+        Map<Instant, Map<String, Object>> byCreatedAt = new HashMap<>();
+        for (Map<String, Object> row : rows) {
+            Instant createdAt = getInstant(row.get(CREATED_AT));
+            if (createdAt != null) {
+                byCreatedAt.put(createdAt, row);
+            }
+        }
+        return createdAts.stream().map(byCreatedAt::get).filter(Objects::nonNull).toList();
     }
 
     /**
@@ -193,13 +237,13 @@ public class MandatoryNotificationServiceImpl implements MandatoryNotificationSe
      * @param subTypeStats  pre-computed sub-type statistics
      * @return result map ready to set on the ApiResponse
      */
-    private Map<String, Object> buildPaginatedResult(List<Map<String, Object>> notifications, int page, int size, List<Map<String, Object>> subTypeStats) {
+    private Map<String, Object> buildPaginatedResult(String userId, List<Map<String, Object>> notifications, int page, int size, List<Map<String, Object>> subTypeStats) {
         int total = notifications.size();
-        int fromIndex = Math.min(page * size, total);
-        int toIndex = Math.min(fromIndex + size, total);
+        int fromIndex = (int) Math.min((long) page * size, total);
+        int toIndex = (int) Math.min((long) fromIndex + size, total);
         if (fromIndex > toIndex) fromIndex = toIndex;
 
-        List<Map<String, Object>> processed = notifications.subList(fromIndex, toIndex).stream()
+        List<Map<String, Object>> processed = fetchFullRows(userId, notifications.subList(fromIndex, toIndex)).stream()
                 .map(this::prepareNotificationResponse)
                 .toList();
 
@@ -230,16 +274,24 @@ public class MandatoryNotificationServiceImpl implements MandatoryNotificationSe
                 updateErrorDetails(response, Constants.USER_ID_DOESNT_EXIST, HttpStatus.BAD_REQUEST);
                 return response;
             }
-            List<Map<String, Object>> merged = fetchAndMergeNotifications(userId);
-            List<Map<String, Object>> filtered = filterNotifications(merged, Instant.MIN, NotificationReadStatus.UNREAD);
+            // Status columns of all rows first (no MESSAGE); most users have nothing unread.
+            List<Map<String, Object>> filtered = filterNotifications(fetchStatusRows(userId), Instant.MIN, NotificationReadStatus.UNREAD);
             List<Map<String, Object>> sorted = sortByCreatedAtAscending(filtered);
-            if (sorted.isEmpty()) {
+            Map<String, Object> current = null;
+            if (!sorted.isEmpty()) {
+                // Full row of the oldest unread one, re-checked in case it was read in between.
+                List<Map<String, Object>> full = fetchFullRows(userId, List.of(sorted.get(0)));
+                if (!full.isEmpty() && isNotificationEligible(full.get(0), Instant.MIN, NotificationReadStatus.UNREAD)) {
+                    current = full.get(0);
+                }
+            }
+            if (current == null) {
                 response.setResponseCode(HttpStatus.OK);
                 response.setResult(Map.of(NOTIFICATION, Collections.emptyMap()));
                 log.info("getCurrentMandatoryNotification: completed, no notifications found");
                 return response;
             }
-            Map<String, Object> notification = prepareNotificationResponse(sorted.get(0));
+            Map<String, Object> notification = prepareNotificationResponse(current);
             response.setResponseCode(HttpStatus.OK);
             response.setResult(Map.of(NOTIFICATION, notification));
             log.info("getCurrentMandatoryNotification: completed");

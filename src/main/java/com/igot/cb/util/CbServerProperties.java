@@ -117,8 +117,9 @@ public class CbServerProperties {
   @Value("${cleanup.peer.validation.audit.deletion.prefix}")
   private String cleanupAuditDeletionPrefix;
   
-  @Value("${mandatory.notification.max.fetch.limit:100}")
-  private int mandatoryNotificationMaxFetchLimit;
+  /** Upper bound on the small status rows read per user by the mandatory APIs. */
+  @Value("${mandatory.notification.status.fetch.limit:5000}")
+  private int mandatoryNotificationStatusFetchLimit;
 
   @Value("${forms.es.index.alias}")
   private String formsEsIndexAlias;
