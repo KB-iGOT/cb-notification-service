@@ -98,6 +98,20 @@ class NotificationControllerTest {
     }
 
     @Test
+    void testGetLastXDaysNotifications_returnsServiceStatus() {
+        ApiResponse apiResponse = new ApiResponse();
+        apiResponse.setResponseCode(HttpStatus.INTERNAL_SERVER_ERROR);
+        when(notificationService.getNotificationsByUserIdAndLastXDays(
+                "token", 7, 0, 10, NotificationReadStatus.BOTH, null))
+                .thenReturn(apiResponse);
+
+        ResponseEntity<?> response = notificationController.getLastXDaysNotifications(
+                "token", 7, 0, 10, NotificationReadStatus.BOTH, null);
+
+        assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, response.getStatusCode());
+    }
+
+    @Test
     void testMarkNotificationsAsRead() {
         String token = "token";
         Map<String, Object> request = new HashMap<>();

@@ -1081,6 +1081,28 @@ class NotificationServiceImplTest {
     }
 
     @Test
+    void testGetNotificationsByUserIdAndLastXDays_negativePage_returnsBadRequest() {
+        when(accessTokenValidator.fetchUserIdFromAccessToken("Bearer abc")).thenReturn("u123");
+
+        ApiResponse response = notificationService.getNotificationsByUserIdAndLastXDays(
+                "Bearer abc", 7, -1, 10, NotificationReadStatus.BOTH, null);
+
+        assertEquals(HttpStatus.BAD_REQUEST, response.getResponseCode());
+        assertEquals(Constants.INVALID_PAGE_OR_SIZE, response.getParams().getErrMsg());
+        verifyNoInteractions(cassandraOperation);
+    }
+
+    @Test
+    void testGetNotificationsByUserIdAndLastXDays_zeroSize_returnsBadRequest() {
+        when(accessTokenValidator.fetchUserIdFromAccessToken("Bearer abc")).thenReturn("u123");
+
+        ApiResponse response = notificationService.getNotificationsByUserIdAndLastXDays(
+                "Bearer abc", 7, 0, 0, NotificationReadStatus.BOTH, null);
+
+        assertEquals(HttpStatus.BAD_REQUEST, response.getResponseCode());
+    }
+
+    @Test
     void testGetNotificationsByUserIdAndLastXDays_FiltersDeletedNotifications() {
         String authToken = "Bearer abc";
         String userId = "u123";

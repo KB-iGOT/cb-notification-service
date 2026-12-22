@@ -573,6 +573,7 @@ public class Constants {
     public static final String ES_LOG_READ_ERROR =
             "Error reading documents from ES for index [{}]: {}";
     public static final String END_DATE = "endDate";
+    public static final String INVALID_PAGE_OR_SIZE = "page must be 0 or more and size must be 1 or more";
     private Constants() {
     }
 }

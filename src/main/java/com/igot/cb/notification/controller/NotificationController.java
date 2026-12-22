@@ -62,7 +62,7 @@ public class NotificationController {
             @RequestParam(required = false) String sub_type) {
 
         ApiResponse response = notificationService.getNotificationsByUserIdAndLastXDays(token, days, page, size, status, sub_type);
-        return new ResponseEntity<>(response, HttpStatus.OK);
+        return new ResponseEntity<>(response, response.getResponseCode());
     }
 
 
