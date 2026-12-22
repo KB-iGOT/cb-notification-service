@@ -1044,12 +1044,16 @@ public class NotificationServiceImpl implements NotificationService {
                     compositeKey
             );
 
-            if (!Constants.SUCCESS.equals(updateResponse.get(Constants.RESPONSE))) {
-                log.warn("Failed to reset unread count for userId: {}", userId);
-            } else {
-                log.info("Unread count successfully reset to 0 for userId: {}", userId);
+            if (updateResponse == null || !Constants.SUCCESS.equals(updateResponse.get(Constants.RESPONSE))) {
+                // Used to log a WARN and still reply success: the badge cleared on screen and came
+                // back with the old number on the next page load, with no error anywhere.
+                log.error("Failed to reset unread count for userId: {}", userId);
+                updateErrorDetails(response,
+                        "Failed to reset unread notification count",
+                        HttpStatus.INTERNAL_SERVER_ERROR);
+                return response;
             }
-
+            log.info("Unread count successfully reset to 0 for userId: {}", userId);
             response.setResponseCode(HttpStatus.OK);
 
         } catch (Exception e) {
